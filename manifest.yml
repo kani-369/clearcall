@@ -1,0 +1,159 @@
+modules:
+  jira:globalPage:
+    - key: clearcall-hub
+      title: "ClearCall Hub"
+      resource: main-ui
+      resolver:
+        function: resolver
+  jira:issuePanel:
+    - key: clearcall-risk-panel
+      title: "ClearCall Confidence"
+      resource: main-ui
+      icon: resource:main-ui;icon.svg
+      resolver:
+        function: resolver
+  jiraServiceManagement:queuePage:
+    - key: clearcall-jsm-vip
+      title: "ClearCall VIP Risk Queue"
+      resource: main-ui
+      resolver:
+        function: resolver
+  rovo:agent:
+    - key: clearcall-copilot
+      name: "ClearCall Copilot"
+      description: Zero-egress customer renewal and escalation readiness copilot across Jira, JSM, Confluence, and Teamwork Graph.
+      prompt: >
+        You are ClearCall Copilot, a zero-egress customer renewal and executive escalation
+        readiness specialist operating strictly inside Atlassian Cloud.
+        Always follow the renewal-readiness-playbook skill and scoring rubric to compute
+        an account's 0-100 ClearCall Confidence Score, classify it as CLEAR, CAUTION, or HOLD,
+        surface engineering and JSM blockers, identify accountable Teamwork Graph owners,
+        and publish grounded executive briefs to Confluence only when requested.
+      conversationStarters:
+        - "Check Acme Corp renewal readiness and ClearCall score"
+        - "What blockers are putting Acme Corp at risk?"
+        - "Find Teamwork Graph owners for Northstar blockers"
+        - "Publish a QBR readiness brief for Northstar"
+      skills:
+        - renewal-readiness-playbook
+      actions:
+        - get-account-readiness
+        - list-account-blockers
+        - find-teamwork-owners
+        - publish-account-brief
+  rovo:skill:
+    - key: renewal-readiness-playbook
+      source:
+        dir: skills/renewal-readiness-playbook
+      dependencies:
+        tools:
+          - get-account-readiness
+          - list-account-blockers
+          - find-teamwork-owners
+          - publish-account-brief
+  rovo:mcp:
+    - key: clearcall-mcp
+      name: "ClearCall MCP"
+      tools:
+        - get-account-readiness
+        - list-account-blockers
+        - find-teamwork-owners
+        - publish-account-brief
+  action:
+    - key: get-account-readiness
+      name: Get Account Readiness
+      function: fn-get-readiness
+      actionVerb: GET
+      description: >
+        Compute the zero-egress ClearCall Confidence Score (0-100), CLEAR/CAUTION/HOLD status,
+        and signal breakdown for a customer account across Jira, JSM, Confluence, and Teamwork Graph.
+      inputs:
+        accountKey:
+          title: Account Key
+          type: string
+          required: true
+          description: Customer account identifier or slug (for example acme-corp or northstar).
+    - key: list-account-blockers
+      name: List Account Blockers
+      function: fn-list-blockers
+      actionVerb: GET
+      description: >
+        Retrieve open engineering blockers, JSM VIP SLA breaches, and unresolved escalation issues
+        affecting renewal or executive call readiness for a customer account.
+      inputs:
+        accountKey:
+          title: Account Key
+          type: string
+          required: true
+          description: Customer account identifier or slug (for example acme-corp or northstar).
+    - key: find-teamwork-owners
+      name: Find Teamwork Owners
+      function: fn-find-owners
+      actionVerb: GET
+      description: >
+        Resolve accountable engineering and support owners and owning Atlassian teams for a customer
+        account's blockers using Atlassian Teamwork Graph.
+      inputs:
+        accountKey:
+          title: Account Key
+          type: string
+          required: true
+          description: Customer account identifier or slug (for example acme-corp or northstar).
+    - key: publish-account-brief
+      name: Publish Account Brief
+      function: fn-publish-brief
+      actionVerb: CREATE
+      description: >
+        Publish a structured ClearCall executive readiness brief page in Confluence with the score,
+        status verdict, active blockers, owners, and recommended talk track.
+      inputs:
+        accountKey:
+          title: Account Key
+          type: string
+          required: true
+          description: Customer account identifier or slug (for example acme-corp or northstar).
+        meetingType:
+          title: Meeting Type
+          type: string
+          required: false
+          description: Optional meeting context such as QBR, Renewal, Exec-Sync, or Incident-Review.
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: fn-get-readiness
+      handler: index.getAccountReadiness
+    - key: fn-list-blockers
+      handler: index.listAccountBlockers
+    - key: fn-find-owners
+      handler: index.findTeamworkOwners
+    - key: fn-publish-brief
+      handler: index.publishAccountBrief
+resources:
+  - key: main-ui
+    path: static/ui/dist
+permissions:
+  content:
+    styles:
+      - unsafe-inline
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:confluence-content.all
+    - read:confluence-space.summary
+    - write:confluence-content
+    - read:page:confluence
+    - read:space:confluence
+    - write:page:confluence
+    - delete:page:confluence
+    - storage:app
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+app:
+  runtime:
+    name: nodejs22.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/fb8b365c-c2de-4e7e-83c0-d314494f5f2f

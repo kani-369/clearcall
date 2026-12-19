@@ -1,0 +1,8 @@
+node_modules/
+static/ui/node_modules/
+.idea/
+/.forge/
+.DS_Store
+*.log
+.env
+.env.*

@@ -1,0 +1,10 @@
+{
+  "_comment": "ClearCall Atlassian Forge MCP configuration for Antigravity / MCP clients. Steps: (1) Open Atlassian Administration > Apps > Sites > [site] > Connected apps > clearcall > View app details and enable 'Expose tools to MCP-compatible apps'; (2) Prime user consent once in Rovo Chat; (3) Copy the `mcpServers` block into your client's MCP config and authenticate via OAuth 2.1.",
+  "mcpServers": {
+    "clearcall": {
+      "url": "https://mcp.atlassian.com/forge/fb8b365c-c2de-4e7e-83c0-d314494f5f2f",
+      "transport": "streamable-http",
+      "auth": "oauth2.1"
+    }
+  }
+}
