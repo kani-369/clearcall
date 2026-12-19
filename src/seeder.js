@@ -16,11 +16,74 @@ const { kvs } = require('@forge/kvs');
 const {
   upsertTrackedAccount,
   removeTrackedAccount,
+  findConfluencePageByTitle,
   escapeHtml
 } = require('./atlassianData');
 
 const SEEDED_ARTIFACTS_KEY = 'clearcall:seededArtifacts';
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const SAMPLE_BRIEF_TITLES = [
+  'Acme Corp — ClearCall Account Brief',
+  'Northstar Health — ClearCall Account Brief',
+  'ClearCall Pre-Call Brief: Acme Corp (QBR)',
+  'ClearCall Pre-Call Brief: Northstar Health (QBR)'
+];
+
+/**
+ * Search Jira issues tagged with `clearcall-sample` via REST API v3 (`/rest/api/3/search/jql`).
+ * Filters strictly to issues carrying the exact `clearcall-sample` label as a safety guard.
+ *
+ * @param {Function} requestJira
+ * @returns {Promise<Array<object>>}
+ */
+async function findSampleJiraIssues(requestJira) {
+  const results = [];
+  let nextPageToken = undefined;
+
+  for (let page = 0; page < 5; page += 1) {
+    const body = {
+      jql: 'labels = "clearcall-sample"',
+      maxResults: 100,
+      fields: ['labels', 'summary'],
+      ...(nextPageToken ? { nextPageToken } : {})
+    };
+
+    try {
+      const response = await requestJira(route`/rest/api/3/search/jql`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body)
+      });
+
+      if (!response || !response.ok) {
+        break;
+      }
+
+      const payload = await response.json();
+      const issues = Array.isArray(payload?.issues) ? payload.issues : [];
+      for (const issue of issues) {
+        const labels = Array.isArray(issue?.fields?.labels)
+          ? issue.fields.labels.map((l) => String(l).toLowerCase())
+          : [];
+        if (issue?.key && labels.includes('clearcall-sample')) {
+          results.push(issue);
+        }
+      }
+
+      if (payload?.isLast || !payload?.nextPageToken) {
+        break;
+      }
+      nextPageToken = payload.nextPageToken;
+    } catch {
+      break;
+    }
+  }
+
+  return results;
+}
 
 /**
  * Resolve Forge user-context clients lazily so tests can inject mocks.
@@ -319,13 +382,24 @@ async function createJiraIssue(spec, requestJira) {
 }
 
 /**
- * Create a Confluence v2 Account Brief page.
+ * Create a Confluence v2 Account Brief page, reusing an existing page with the
+ * exact same title in the target space if one already exists (e.g., left over
+ * from a previous environment install).
  *
  * @param {object} spec
  * @param {Function} requestConfluence
- * @returns {Promise<{ pageId: string, title: string }>}
+ * @returns {Promise<{ pageId: string, title: string, reused: boolean }>}
  */
 async function createConfluenceBriefPage(spec, requestConfluence) {
+  const existing = await findConfluencePageByTitle(spec.spaceId, spec.title, requestConfluence);
+  if (existing?.id) {
+    return {
+      pageId: String(existing.id),
+      title: existing.title || spec.title,
+      reused: true
+    };
+  }
+
   const response = await requestConfluence(route`/wiki/api/v2/pages`, {
     method: 'POST',
     headers: {
@@ -345,6 +419,16 @@ async function createConfluenceBriefPage(spec, requestConfluence) {
 
   if (!response.ok) {
     const errorText = await response.text();
+    if (response.status === 400 && /already exists/i.test(errorText)) {
+      const conflict = await findConfluencePageByTitle(spec.spaceId, spec.title, requestConfluence);
+      if (conflict?.id) {
+        return {
+          pageId: String(conflict.id),
+          title: conflict.title || spec.title,
+          reused: true
+        };
+      }
+    }
     throw new Error(
       `Failed to create demo Confluence page "${spec.title}" (${response.status}): ${errorText}`
     );
@@ -353,7 +437,8 @@ async function createConfluenceBriefPage(spec, requestConfluence) {
   const created = await response.json();
   return {
     pageId: String(created.id),
-    title: created.title || spec.title
+    title: created.title || spec.title,
+    reused: false
   };
 }
 
@@ -378,12 +463,13 @@ async function seedSampleAccounts(deps = {}) {
     };
   }
 
-  // Auto-discover project, site priorities, Confluence space, and current user in parallel.
-  const [project, priorities, space, currentUser] = await Promise.all([
+  // Auto-discover project, site priorities, Confluence space, current user, and any orphaned sample issues in parallel.
+  const [project, priorities, space, currentUser, existingSampleIssues] = await Promise.all([
     discoverJiraProject(requestJira),
     discoverPriorities(requestJira),
     discoverConfluenceSpace(requestConfluence),
-    discoverCurrentUser(requestJira)
+    discoverCurrentUser(requestJira),
+    findSampleJiraIssues(requestJira)
   ]);
 
   const assigneeAccountId = currentUser?.accountId || null;
@@ -397,11 +483,25 @@ async function seedSampleAccounts(deps = {}) {
   const acmeLastReviewedAt = formatOffsetIso(referenceNow, -45);
   const northstarLastReviewedAt = referenceNow.toISOString();
 
+  // Reuse orphaned `clearcall-sample` issues if they already exist so a fresh environment never double-seeds 0/100.
+  const findExistingSample = (requiredLabels) =>
+    existingSampleIssues.find((iss) => {
+      const labels = (iss?.fields?.labels || []).map((l) => String(l).toLowerCase());
+      return requiredLabels.every((req) => labels.includes(req.toLowerCase()));
+    }) || null;
+
+  const existingAcmeIncident = findExistingSample(['clearcall-DEMO-ACME', 'clearcall-incident']);
+  const existingAcmeBlockers = existingSampleIssues.filter((iss) => {
+    const labels = (iss?.fields?.labels || []).map((l) => String(l).toLowerCase());
+    return labels.includes('clearcall-demo-acme') && labels.includes('clearcall-blocker');
+  });
+  const existingNorthstarTask = findExistingSample(['clearcall-DEMO-NORTHSTAR', 'clearcall-task']);
+
   const createdIssueKeys = [];
   const createdPageIds = [];
 
   try {
-    // Create all demo Jira issues and Confluence pages in parallel.
+    // Create (or reuse existing orphaned) demo Jira issues and Confluence pages in parallel.
     const [
       acmeIncident,
       acmeBlockerOne,
@@ -410,73 +510,93 @@ async function seedSampleAccounts(deps = {}) {
       acmePage,
       northstarPage
     ] = await Promise.all([
-      createJiraIssue(
-        {
-          projectKey: project.key,
-          issueTypeId: incidentType.id,
-          priorityId: priorities.highPriority?.id || null,
-          assigneeAccountId,
-          summary: '[Acme Corp] Production SSO SAML login failures for enterprise VIP users',
-          description:
-            'Seeded ClearCall demo incident representing an active high-severity support escalation affecting Acme Corp ahead of renewal.',
-          labels: ['clearcall-DEMO-ACME', 'clearcall-incident', 'clearcall-sample']
-        },
-        requestJira
-      ).then((res) => {
-        createdIssueKeys.push(res.key);
-        return res;
-      }),
-      createJiraIssue(
-        {
-          projectKey: project.key,
-          issueTypeId: engineeringType.id,
-          priorityId: priorities.highPriority?.id || null,
-          assigneeAccountId,
-          summary: '[Acme Corp] Unblock SAML metadata certificate rotation rollback fix',
-          description:
-            'Seeded ClearCall demo engineering blocker overdue by 7 days ahead of Acme Corp renewal.',
-          dueDate: overdueDueDate,
-          labels: ['clearcall-DEMO-ACME', 'clearcall-blocker', 'blocked', 'clearcall-sample']
-        },
-        requestJira
-      ).then((res) => {
-        createdIssueKeys.push(res.key);
-        return res;
-      }),
-      createJiraIssue(
-        {
-          projectKey: project.key,
-          issueTypeId: engineeringType.id,
-          priorityId: priorities.highPriority?.id || null,
-          assigneeAccountId,
-          summary: '[Acme Corp] Audit log webhook export schema mismatch blocking QBR sign-off',
-          description:
-            'Seeded ClearCall demo engineering blocker overdue by 7 days impacting Acme Corp compliance sign-off.',
-          dueDate: overdueDueDate,
-          labels: ['clearcall-DEMO-ACME', 'clearcall-blocker', 'blocked', 'clearcall-sample']
-        },
-        requestJira
-      ).then((res) => {
-        createdIssueKeys.push(res.key);
-        return res;
-      }),
-      createJiraIssue(
-        {
-          projectKey: project.key,
-          issueTypeId: engineeringType.id,
-          priorityId: priorities.normalPriority?.id || null,
-          assigneeAccountId,
-          summary: '[Northstar Health] Confirm Q1 adoption telemetry review deck',
-          description:
-            'Seeded ClearCall demo routine follow-up item on track ahead of Northstar Health renewal.',
-          dueDate: futureDueDate,
-          labels: ['clearcall-DEMO-NORTHSTAR', 'clearcall-task', 'clearcall-sample']
-        },
-        requestJira
-      ).then((res) => {
-        createdIssueKeys.push(res.key);
-        return res;
-      }),
+      existingAcmeIncident
+        ? Promise.resolve({
+            id: String(existingAcmeIncident.id || ''),
+            key: String(existingAcmeIncident.key)
+          })
+        : createJiraIssue(
+            {
+              projectKey: project.key,
+              issueTypeId: incidentType.id,
+              priorityId: priorities.highPriority?.id || null,
+              assigneeAccountId,
+              summary: '[Acme Corp] Production SSO SAML login failures for enterprise VIP users',
+              description:
+                'Seeded ClearCall demo incident representing an active high-severity support escalation affecting Acme Corp ahead of renewal.',
+              labels: ['clearcall-DEMO-ACME', 'clearcall-incident', 'clearcall-sample']
+            },
+            requestJira
+          ).then((res) => {
+            createdIssueKeys.push(res.key);
+            return res;
+          }),
+      existingAcmeBlockers[0]
+        ? Promise.resolve({
+            id: String(existingAcmeBlockers[0].id || ''),
+            key: String(existingAcmeBlockers[0].key)
+          })
+        : createJiraIssue(
+            {
+              projectKey: project.key,
+              issueTypeId: engineeringType.id,
+              priorityId: priorities.highPriority?.id || null,
+              assigneeAccountId,
+              summary: '[Acme Corp] Unblock SAML metadata certificate rotation rollback fix',
+              description:
+                'Seeded ClearCall demo engineering blocker overdue by 7 days ahead of Acme Corp renewal.',
+              dueDate: overdueDueDate,
+              labels: ['clearcall-DEMO-ACME', 'clearcall-blocker', 'blocked', 'clearcall-sample']
+            },
+            requestJira
+          ).then((res) => {
+            createdIssueKeys.push(res.key);
+            return res;
+          }),
+      existingAcmeBlockers[1]
+        ? Promise.resolve({
+            id: String(existingAcmeBlockers[1].id || ''),
+            key: String(existingAcmeBlockers[1].key)
+          })
+        : createJiraIssue(
+            {
+              projectKey: project.key,
+              issueTypeId: engineeringType.id,
+              priorityId: priorities.highPriority?.id || null,
+              assigneeAccountId,
+              summary: '[Acme Corp] Audit log webhook export schema mismatch blocking QBR sign-off',
+              description:
+                'Seeded ClearCall demo engineering blocker overdue by 7 days impacting Acme Corp compliance sign-off.',
+              dueDate: overdueDueDate,
+              labels: ['clearcall-DEMO-ACME', 'clearcall-blocker', 'blocked', 'clearcall-sample']
+            },
+            requestJira
+          ).then((res) => {
+            createdIssueKeys.push(res.key);
+            return res;
+          }),
+      existingNorthstarTask
+        ? Promise.resolve({
+            id: String(existingNorthstarTask.id || ''),
+            key: String(existingNorthstarTask.key)
+          })
+        : createJiraIssue(
+            {
+              projectKey: project.key,
+              issueTypeId: engineeringType.id,
+              priorityId: priorities.normalPriority?.id || null,
+              assigneeAccountId,
+              summary: '[Northstar Health] Confirm Q1 adoption telemetry review deck',
+              description:
+                'Seeded ClearCall demo routine follow-up item on track ahead of Northstar Health renewal.',
+              dueDate: futureDueDate,
+              labels: ['clearcall-DEMO-NORTHSTAR', 'clearcall-task', 'clearcall-sample']
+            },
+            requestJira
+          ).then((res) => {
+            createdIssueKeys.push(res.key);
+            return res;
+          }),
       createConfluenceBriefPage(
         {
           spaceId: space.id,
@@ -487,7 +607,9 @@ async function seedSampleAccounts(deps = {}) {
         },
         requestConfluence
       ).then((res) => {
-        createdPageIds.push(res.pageId);
+        if (!res.reused) {
+          createdPageIds.push(res.pageId);
+        }
         return res;
       }),
       createConfluenceBriefPage(
@@ -500,7 +622,9 @@ async function seedSampleAccounts(deps = {}) {
         },
         requestConfluence
       ).then((res) => {
-        createdPageIds.push(res.pageId);
+        if (!res.reused) {
+          createdPageIds.push(res.pageId);
+        }
         return res;
       })
     ]);
@@ -590,9 +714,48 @@ async function cleanupSampleAccounts(deps = {}) {
   const { requestJira, requestConfluence, storage } = clients;
 
   const artifacts = await storage.get(SEEDED_ARTIFACTS_KEY);
-  const issueKeys = Array.isArray(artifacts?.issueKeys) ? artifacts.issueKeys : [];
-  const pageIds = Array.isArray(artifacts?.pageIds) ? artifacts.pageIds : [];
+  const issueKeySet = new Set(
+    (Array.isArray(artifacts?.issueKeys) ? artifacts.issueKeys : []).map((k) => String(k))
+  );
+  const pageIdSet = new Set(
+    (Array.isArray(artifacts?.pageIds) ? artifacts.pageIds : []).map((id) => String(id))
+  );
 
+  // Also discover any orphaned `clearcall-sample` Jira issues left over from prior installs.
+  const orphanedIssues = await findSampleJiraIssues(requestJira);
+  for (const issue of orphanedIssues) {
+    if (issue?.key) {
+      issueKeySet.add(String(issue.key));
+    }
+  }
+
+  // Also discover any orphaned sample Confluence brief pages by exact known sample titles.
+  const spaceIds = new Set();
+  if (artifacts?.spaceId) {
+    spaceIds.add(String(artifacts.spaceId));
+  }
+  try {
+    const discoveredSpace = await discoverConfluenceSpace(requestConfluence);
+    if (discoveredSpace?.id) {
+      spaceIds.add(String(discoveredSpace.id));
+    }
+  } catch {
+    // Best-effort orphan discovery; continue deleting tracked artifacts.
+  }
+
+  await Promise.all(
+    [...spaceIds].flatMap((spaceId) =>
+      SAMPLE_BRIEF_TITLES.map(async (title) => {
+        const match = await findConfluencePageByTitle(spaceId, title, requestConfluence);
+        if (match?.id) {
+          pageIdSet.add(String(match.id));
+        }
+      })
+    )
+  );
+
+  const issueKeys = [...issueKeySet];
+  const pageIds = [...pageIdSet];
   const deletedIssues = [];
   const deletedPages = [];
 
@@ -636,10 +799,12 @@ async function cleanupSampleAccounts(deps = {}) {
 
 module.exports = {
   SEEDED_ARTIFACTS_KEY,
+  SAMPLE_BRIEF_TITLES,
   discoverJiraProject,
   discoverIssueTypes,
   discoverPriorities,
   discoverConfluenceSpace,
+  findSampleJiraIssues,
   seedSampleAccounts,
   cleanupSampleAccounts
 };

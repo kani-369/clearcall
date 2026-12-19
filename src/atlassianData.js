@@ -852,9 +852,93 @@ function formatPreCallBriefHtml({
 }
 
 /**
+ * Look up a Confluence page by exact title inside a given space.
+ *
+ * Uses `@forge/api` `route` interpolation so the title query parameter is
+ * properly URL-encoded without double-encoding.
+ *
+ * @param {string} spaceId
+ * @param {string} title
+ * @param {Function} requestConfluence
+ * @returns {Promise<object|null>}
+ */
+async function findConfluencePageByTitle(spaceId, title, requestConfluence) {
+  const cleanSpaceId = spaceId ? String(spaceId).trim() : '';
+  const cleanTitle = typeof title === 'string' ? title.trim() : '';
+  if (!cleanSpaceId || !cleanTitle || typeof requestConfluence !== 'function') {
+    return null;
+  }
+
+  try {
+    const response = await requestConfluence(
+      route`/wiki/api/v2/spaces/${cleanSpaceId}/pages?title=${cleanTitle}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json'
+        }
+      }
+    );
+
+    if (!response || !response.ok) {
+      return null;
+    }
+
+    const payload = await response.json();
+    const results = Array.isArray(payload?.results) ? payload.results : [];
+    if (results.length === 0) {
+      return null;
+    }
+
+    const exact = results.find((p) => String(p?.title || '').trim() === cleanTitle);
+    return exact || results[0];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Helper to execute a Confluence v2 page update (`PUT /wiki/api/v2/pages/{id}`),
+ * incrementing `version.number`.
+ *
+ * @param {object} args
+ * @returns {Promise<{ response: object, nextVersion: number }>}
+ */
+async function sendConfluencePageUpdate({ pageId, title, storageValue, meetingType, versionNumber, requestConfluence }) {
+  const nextVersion = Number(versionNumber || 1) + 1;
+  const response = await requestConfluence(route`/wiki/api/v2/pages/${String(pageId)}`, {
+    method: 'PUT',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      id: String(pageId),
+      status: 'current',
+      title,
+      body: {
+        representation: 'storage',
+        value: storageValue
+      },
+      version: {
+        number: nextVersion,
+        message: `Updated by ClearCall (${meetingType})`
+      }
+    })
+  });
+  return { response, nextVersion };
+}
+
+/**
  * Create or update a formatted Confluence Pre-Call Brief page for `publish-account-brief`.
- * Updates the existing linked page when `confluencePageId` exists; otherwise creates a new
- * page in Confluence and persists its `confluencePageId` in Forge Storage.
+ *
+ * Handles title collisions cleanly so `Publish Pre-Call Brief` never fails with
+ * HTTP 400 `"A page with this title already exists"`:
+ * 1. Before creating or renaming a page to `title` in `spaceId`, searches for an
+ *    existing page with that exact title and updates/re-links to it if found.
+ * 2. Keeps a defensive fallback if `PUT` or `POST` still returns HTTP 400 mentioning
+ *    `"already exists"` — looks up the conflicting page by title and updates it
+ *    (or keeps the current page's existing title).
  *
  * @param {object} params
  * @param {string} params.accountKey
@@ -872,6 +956,7 @@ function formatPreCallBriefHtml({
  *   pageId: string,
  *   title: string,
  *   versionNumber: number,
+ *   relativePath: string|null,
  *   webUrl: string|null
  * }>}
  */
@@ -907,63 +992,154 @@ async function upsertAccountBriefPage(params, clients = {}) {
     });
   const nowIso = new Date().toISOString();
 
+  /**
+   * Persist updated page link metadata and return normalized result.
+   */
+  const finalizeResult = async (action, pageObj, fallbackPageId, fallbackTitle, fallbackVersion, fallbackSpaceId, fallbackMeta = null) => {
+    const finalPageId = String(pageObj?.id || fallbackPageId);
+    const pageWithId = { ...(pageObj || {}), id: finalPageId };
+    const result = {
+      action,
+      pageId: finalPageId,
+      title: pageObj?.title || fallbackTitle,
+      versionNumber: Number(pageObj?.version?.number || fallbackVersion || 1),
+      relativePath: buildConfluenceRelativePath(pageWithId) || fallbackMeta?.relativePath || null,
+      webUrl: buildConfluenceWebUrl(pageWithId) || fallbackMeta?.webUrl || null
+    };
+
+    await upsertTrackedAccount(
+      {
+        accountKey,
+        name: accountName,
+        confluencePageId: result.pageId,
+        confluenceSpaceId: String(
+          pageObj?.spaceId || fallbackSpaceId || tracked?.confluenceSpaceId || ''
+        ) || undefined,
+        lastReviewedAt: nowIso
+      },
+      resolvedClients
+    );
+
+    return result;
+  };
+
+  /**
+   * Update a specific existing page by ID, handling HTTP 400 title conflicts defensively.
+   */
+  const updateTargetPage = async (pageMeta, effectiveSpaceId) => {
+    const { response: updateResponse, nextVersion } = await sendConfluencePageUpdate({
+      pageId: pageMeta.pageId,
+      title,
+      storageValue,
+      meetingType,
+      versionNumber: pageMeta.versionNumber,
+      requestConfluence
+    });
+
+    if (updateResponse.ok) {
+      const updatedPage = await updateResponse.json();
+      return finalizeResult(
+        'updated',
+        updatedPage,
+        pageMeta.pageId,
+        title,
+        nextVersion,
+        effectiveSpaceId,
+        pageMeta
+      );
+    }
+
+    const errorText = await updateResponse.text();
+    if (updateResponse.status === 400 && /already exists/i.test(errorText)) {
+      const conflict = await findConfluencePageByTitle(effectiveSpaceId, title, requestConfluence);
+      if (conflict?.id && String(conflict.id) !== String(pageMeta.pageId)) {
+        const conflictMeta =
+          (await fetchConfluenceBriefMetadata(conflict.id, {}, resolvedClients)) || {
+            pageId: String(conflict.id),
+            title: conflict.title || title,
+            spaceId: conflict.spaceId ? String(conflict.spaceId) : effectiveSpaceId,
+            versionNumber: Number(conflict.version?.number || 1),
+            relativePath: buildConfluenceRelativePath(conflict),
+            webUrl: buildConfluenceWebUrl(conflict)
+          };
+        const retryConflict = await sendConfluencePageUpdate({
+          pageId: conflictMeta.pageId,
+          title,
+          storageValue,
+          meetingType,
+          versionNumber: conflictMeta.versionNumber,
+          requestConfluence
+        });
+        if (!retryConflict.response.ok) {
+          const retryErr = await retryConflict.response.text();
+          throw new Error(
+            `Confluence page update failed (${retryConflict.response.status}): ${retryErr}`
+          );
+        }
+        const updatedConflict = await retryConflict.response.json();
+        return finalizeResult(
+          'updated',
+          updatedConflict,
+          conflictMeta.pageId,
+          title,
+          retryConflict.nextVersion,
+          conflictMeta.spaceId || effectiveSpaceId,
+          conflictMeta
+        );
+      }
+
+      // Otherwise keep the current page's existing title so the update succeeds cleanly.
+      const keepTitle = pageMeta.title || title;
+      const retryKeep = await sendConfluencePageUpdate({
+        pageId: pageMeta.pageId,
+        title: keepTitle,
+        storageValue,
+        meetingType,
+        versionNumber: pageMeta.versionNumber,
+        requestConfluence
+      });
+      if (!retryKeep.response.ok) {
+        const retryErr = await retryKeep.response.text();
+        throw new Error(`Confluence page update failed (${retryKeep.response.status}): ${retryErr}`);
+      }
+      const updatedKeep = await retryKeep.response.json();
+      return finalizeResult(
+        'updated',
+        updatedKeep,
+        pageMeta.pageId,
+        keepTitle,
+        retryKeep.nextVersion,
+        effectiveSpaceId,
+        pageMeta
+      );
+    }
+
+    throw new Error(`Confluence page update failed (${updateResponse.status}): ${errorText}`);
+  };
+
   if (targetPageId) {
     const existing = await fetchConfluenceBriefMetadata(targetPageId, {}, resolvedClients);
     if (existing) {
-      const nextVersion = existing.versionNumber + 1;
-      const updateResponse = await requestConfluence(
-        route`/wiki/api/v2/pages/${existing.pageId}`,
-        {
-          method: 'PUT',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            id: existing.pageId,
-            status: 'current',
-            title,
-            body: {
-              representation: 'storage',
-              value: storageValue
-            },
-            version: {
-              number: nextVersion,
-              message: `Updated by ClearCall (${meetingType})`
-            }
-          })
-        }
-      );
+      const effectiveSpaceId = existing.spaceId || params.spaceId || tracked?.confluenceSpaceId || null;
 
-      if (!updateResponse.ok) {
-        const errorText = await updateResponse.text();
-        throw new Error(`Confluence page update failed (${updateResponse.status}): ${errorText}`);
+      // Pre-flight collision check when renaming to a different title in the same space.
+      if (effectiveSpaceId && String(existing.title || '').trim() !== title.trim()) {
+        const conflict = await findConfluencePageByTitle(effectiveSpaceId, title, requestConfluence);
+        if (conflict?.id && String(conflict.id) !== String(existing.pageId)) {
+          const conflictMeta =
+            (await fetchConfluenceBriefMetadata(conflict.id, {}, resolvedClients)) || {
+              pageId: String(conflict.id),
+              title: conflict.title || title,
+              spaceId: conflict.spaceId ? String(conflict.spaceId) : effectiveSpaceId,
+              versionNumber: Number(conflict.version?.number || 1),
+              relativePath: buildConfluenceRelativePath(conflict),
+              webUrl: buildConfluenceWebUrl(conflict)
+            };
+          return updateTargetPage(conflictMeta, effectiveSpaceId);
+        }
       }
 
-      const updatedPage = await updateResponse.json();
-      const updatedPageId = String(updatedPage.id || existing.pageId);
-      const updatedWithId = { ...updatedPage, id: updatedPageId };
-      const result = {
-        action: 'updated',
-        pageId: updatedPageId,
-        title: updatedPage.title || title,
-        versionNumber: Number(updatedPage.version?.number || nextVersion),
-        relativePath: buildConfluenceRelativePath(updatedWithId) || existing.relativePath,
-        webUrl: buildConfluenceWebUrl(updatedWithId) || existing.webUrl
-      };
-
-      await upsertTrackedAccount(
-        {
-          accountKey,
-          name: accountName,
-          confluencePageId: result.pageId,
-          confluenceSpaceId: updatedPage.spaceId || existing.spaceId || tracked?.confluenceSpaceId,
-          lastReviewedAt: nowIso
-        },
-        resolvedClients
-      );
-
-      return result;
+      return updateTargetPage(existing, effectiveSpaceId);
     }
   }
 
@@ -971,6 +1147,21 @@ async function upsertAccountBriefPage(params, clients = {}) {
     params.spaceId || tracked?.confluenceSpaceId,
     resolvedClients
   );
+
+  // Pre-flight collision check before creating a new page with `title`.
+  const existingByTitle = await findConfluencePageByTitle(spaceId, title, requestConfluence);
+  if (existingByTitle?.id) {
+    const existingMeta =
+      (await fetchConfluenceBriefMetadata(existingByTitle.id, {}, resolvedClients)) || {
+        pageId: String(existingByTitle.id),
+        title: existingByTitle.title || title,
+        spaceId: existingByTitle.spaceId ? String(existingByTitle.spaceId) : spaceId,
+        versionNumber: Number(existingByTitle.version?.number || 1),
+        relativePath: buildConfluenceRelativePath(existingByTitle),
+        webUrl: buildConfluenceWebUrl(existingByTitle)
+      };
+    return updateTargetPage(existingMeta, spaceId);
+  }
 
   const createResponse = await requestConfluence(route`/wiki/api/v2/pages`, {
     method: 'POST',
@@ -991,33 +1182,27 @@ async function upsertAccountBriefPage(params, clients = {}) {
 
   if (!createResponse.ok) {
     const errorText = await createResponse.text();
+    // Defensive fallback if another page with the exact same title appeared or wasn't returned pre-flight.
+    if (createResponse.status === 400 && /already exists/i.test(errorText)) {
+      const conflict = await findConfluencePageByTitle(spaceId, title, requestConfluence);
+      if (conflict?.id) {
+        const conflictMeta =
+          (await fetchConfluenceBriefMetadata(conflict.id, {}, resolvedClients)) || {
+            pageId: String(conflict.id),
+            title: conflict.title || title,
+            spaceId: conflict.spaceId ? String(conflict.spaceId) : spaceId,
+            versionNumber: Number(conflict.version?.number || 1),
+            relativePath: buildConfluenceRelativePath(conflict),
+            webUrl: buildConfluenceWebUrl(conflict)
+          };
+        return updateTargetPage(conflictMeta, spaceId);
+      }
+    }
     throw new Error(`Confluence page creation failed (${createResponse.status}): ${errorText}`);
   }
 
   const createdPage = await createResponse.json();
-  const createdPageId = String(createdPage.id);
-  const createdWithId = { ...createdPage, id: createdPageId };
-  const result = {
-    action: 'created',
-    pageId: createdPageId,
-    title: createdPage.title || title,
-    versionNumber: Number(createdPage.version?.number || 1),
-    relativePath: buildConfluenceRelativePath(createdWithId),
-    webUrl: buildConfluenceWebUrl(createdWithId)
-  };
-
-  await upsertTrackedAccount(
-    {
-      accountKey,
-      name: accountName,
-      confluencePageId: result.pageId,
-      confluenceSpaceId: String(createdPage.spaceId || spaceId),
-      lastReviewedAt: nowIso
-    },
-    resolvedClients
-  );
-
-  return result;
+  return finalizeResult('created', createdPage, String(createdPage.id), title, 1, spaceId);
 }
 
 module.exports = {
@@ -1032,6 +1217,7 @@ module.exports = {
   normalizeJiraIssue,
   fetchAccountIssues,
   fetchConfluenceBriefMetadata,
+  findConfluencePageByTitle,
   buildConfluenceRelativePath,
   buildConfluenceWebUrl,
   looksLikeAccountId,

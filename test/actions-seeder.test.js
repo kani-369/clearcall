@@ -210,13 +210,23 @@ function createInMemoryAtlassianEnv({ fixedNowIso }) {
     const path = routeToPath(url);
     const method = (init.method || 'GET').toUpperCase();
 
-    if (method === 'GET' && path.startsWith('/wiki/api/v2/spaces')) {
+    if (method === 'GET' && path.startsWith('/wiki/api/v2/spaces?')) {
       return createJsonResponse({
         results: [
           { id: 'SPC-PERSONAL', type: 'personal', status: 'current' },
           { id: 'SPC-GLOBAL', type: 'global', status: 'current' }
         ]
       });
+    }
+
+    if (method === 'GET' && path.includes('/pages?title=')) {
+      const spaceId = path.split('/')[5];
+      const rawTitle = path.split('?title=')[1] || '';
+      const targetTitle = decodeURIComponent(rawTitle);
+      const matches = Array.from(confluencePages.values()).filter(
+        (p) => String(p.spaceId) === String(spaceId) && String(p.title) === targetTitle
+      );
+      return createJsonResponse({ results: matches });
     }
 
     if (method === 'POST' && path === '/wiki/api/v2/pages') {
@@ -472,5 +482,96 @@ describe('ClearCall seeder, cleanup, actions, and resolver integration', () => {
     // Ensure ACCOUNTS_STORAGE_KEY remains consistent.
     const rawAccounts = await storage.get(ACCOUNTS_STORAGE_KEY);
     assert.equal(rawAccounts.length, 2);
+  });
+
+  it('cleans up orphaned clearcall-sample issues and brief pages not listed in clearcall:seededArtifacts and avoids double-seeding', async () => {
+    const storage = createMockStorage(); // Empty clearcall:seededArtifacts simulates fresh prod install
+    const env = createInMemoryAtlassianEnv({ fixedNowIso: FIXED_NOW });
+    const deps = {
+      now: FIXED_NOW,
+      storage,
+      requestJira: env.requestJira,
+      requestConfluence: env.requestConfluence
+    };
+
+    // Plant orphaned sample artifacts left over from a prior `development` install.
+    env.jiraIssues.set('ORPHAN-1', {
+      id: '901',
+      key: 'ORPHAN-1',
+      fields: {
+        summary: '[Acme Corp] Orphaned incident',
+        project: { key: 'VIP', projectTypeKey: 'service_desk' },
+        issuetype: { name: '[System] Incident' },
+        priority: { name: 'Highest' },
+        status: { name: 'Open', statusCategory: { key: 'indeterminate' } },
+        labels: ['clearcall-DEMO-ACME', 'clearcall-incident', 'clearcall-sample'],
+        resolution: null
+      }
+    });
+    env.jiraIssues.set('ORPHAN-2', {
+      id: '902',
+      key: 'ORPHAN-2',
+      fields: {
+        summary: '[Acme Corp] Orphaned blocker 1',
+        project: { key: 'VIP', projectTypeKey: 'service_desk' },
+        issuetype: { name: 'Task' },
+        priority: { name: 'High' },
+        status: { name: 'Open', statusCategory: { key: 'indeterminate' } },
+        duedate: '2026-12-10',
+        labels: ['clearcall-DEMO-ACME', 'clearcall-blocker', 'blocked', 'clearcall-sample'],
+        resolution: null
+      }
+    });
+    env.jiraIssues.set('ORPHAN-3', {
+      id: '903',
+      key: 'ORPHAN-3',
+      fields: {
+        summary: '[Acme Corp] Orphaned blocker 2',
+        project: { key: 'VIP', projectTypeKey: 'service_desk' },
+        issuetype: { name: 'Task' },
+        priority: { name: 'High' },
+        status: { name: 'Open', statusCategory: { key: 'indeterminate' } },
+        duedate: '2026-12-10',
+        labels: ['clearcall-DEMO-ACME', 'clearcall-blocker', 'blocked', 'clearcall-sample'],
+        resolution: null
+      }
+    });
+    env.confluencePages.set('777', {
+      id: '777',
+      title: 'Acme Corp — ClearCall Account Brief',
+      spaceId: 'SPC-GLOBAL',
+      version: { number: 2, createdAt: FIXED_NOW, authorId: 'user-csm-1' },
+      _links: { base: 'https://demo.atlassian.net/wiki', webui: '/spaces/CS/pages/777' }
+    });
+    env.confluencePages.set('778', {
+      id: '778',
+      title: 'ClearCall Pre-Call Brief: Acme Corp (QBR)',
+      spaceId: 'SPC-GLOBAL',
+      version: { number: 1, createdAt: FIXED_NOW, authorId: 'user-csm-1' },
+      _links: { base: 'https://demo.atlassian.net/wiki', webui: '/spaces/CS/pages/778' }
+    });
+
+    // 1. Seed should reuse ORPHAN-1/2/3 and page 777 without duplicating Acme issues (30/100 HOLD, not 0/100).
+    const seeded = await seedSampleAccounts(deps);
+    assert.ok(seeded.issueKeys.includes('ORPHAN-1'));
+    assert.ok(seeded.issueKeys.includes('ORPHAN-2'));
+    assert.ok(seeded.issueKeys.includes('ORPHAN-3'));
+    assert.ok(seeded.pageIds.includes('777'));
+    const acmeReadiness = await getAccountReadiness({ accountKey: 'DEMO-ACME' }, {}, deps);
+    assert.equal(acmeReadiness.score, 30);
+    assert.equal(acmeReadiness.verdict, 'HOLD');
+
+    // 2. Wipe clearcall:seededArtifacts to simulate orphan cleanup on a fresh install.
+    await storage.delete(SEEDED_ARTIFACTS_KEY);
+    const cleanup = await cleanupSampleAccounts(deps);
+    assert.equal(cleanup.cleaned, true);
+    assert.equal(env.jiraIssues.has('ORPHAN-1'), false);
+    assert.equal(env.jiraIssues.has('ORPHAN-2'), false);
+    assert.equal(env.jiraIssues.has('ORPHAN-3'), false);
+    assert.equal(env.confluencePages.has('777'), false);
+    assert.equal(env.confluencePages.has('778'), false);
+    // Pre-existing unrelated data must remain untouched.
+    assert.equal(env.jiraIssues.has('PRE-1'), true);
+    assert.equal(env.confluencePages.has('99'), true);
   });
 });

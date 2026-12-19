@@ -238,4 +238,85 @@ describe('atlassianData account registry and REST helpers', () => {
     assert.equal(updated.versionNumber, 3);
     assert.equal(updated.relativePath, '/wiki/spaces/CS/pages/555');
   });
+
+  it('resolves Confluence HTTP 400 "A page with this title already exists" collisions by updating the existing page', async () => {
+    const storage = createMockStorage();
+    await upsertTrackedAccount(
+      { accountKey: 'DEMO-ACME', name: 'Acme Corp', confluenceSpaceId: 'SPACE1' },
+      { storage }
+    );
+
+    let postAttempts = 0;
+    let putCalls = 0;
+    let titleLookups = 0;
+
+    const requestConfluence = async (url, init) => {
+      const path = routeToPath(url);
+      if (init.method === 'GET' && path.startsWith('/wiki/api/v2/spaces/SPACE1/pages?title=')) {
+        titleLookups += 1;
+        // Simulate pre-flight miss on first call, then return conflicting page on 400 fallback!
+        if (titleLookups === 1) {
+          return createJsonResponse({ results: [] });
+        }
+        return createJsonResponse({
+          results: [
+            {
+              id: '999',
+              title: 'ClearCall Pre-Call Brief: Acme Corp (QBR)',
+              spaceId: 'SPACE1',
+              version: { number: 4 },
+              _links: { base: 'https://example.atlassian.net/wiki', webui: '/spaces/CS/pages/999' }
+            }
+          ]
+        });
+      }
+      if (init.method === 'POST' && path === '/wiki/api/v2/pages') {
+        postAttempts += 1;
+        return createJsonResponse(
+          { errors: [{ status: 400, title: 'A page with this title already exists' }] },
+          400
+        );
+      }
+      if (init.method === 'GET' && path === '/wiki/api/v2/pages/999') {
+        return createJsonResponse({
+          id: '999',
+          title: 'ClearCall Pre-Call Brief: Acme Corp (QBR)',
+          spaceId: 'SPACE1',
+          version: { number: 4, createdAt: '2026-12-01T12:00:00.000Z' },
+          _links: { base: 'https://example.atlassian.net/wiki', webui: '/spaces/CS/pages/999' }
+        });
+      }
+      if (init.method === 'PUT' && path === '/wiki/api/v2/pages/999') {
+        putCalls += 1;
+        const parsed = JSON.parse(init.body);
+        return createJsonResponse({
+          id: '999',
+          title: parsed.title,
+          spaceId: 'SPACE1',
+          version: { number: parsed.version.number },
+          _links: { base: 'https://example.atlassian.net/wiki', webui: '/spaces/CS/pages/999' }
+        });
+      }
+      throw new Error(`Unexpected Confluence call: ${init.method} ${path}`);
+    };
+
+    const result = await upsertAccountBriefPage(
+      {
+        accountKey: 'DEMO-ACME',
+        meetingType: 'QBR',
+        readiness: { score: 30, verdict: 'HOLD', breakdown: [] }
+      },
+      { requestConfluence, storage }
+    );
+
+    assert.equal(postAttempts, 1);
+    assert.equal(putCalls, 1);
+    assert.equal(result.action, 'updated');
+    assert.equal(result.pageId, '999');
+    assert.equal(result.versionNumber, 5);
+    assert.equal(result.relativePath, '/wiki/spaces/CS/pages/999');
+
+    const acct = await getTrackedAccount('DEMO-ACME', { storage });
+    assert.equal(acct.confluencePageId, '999');
+  });
 });
