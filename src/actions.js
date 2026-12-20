@@ -8,10 +8,13 @@
  * zero external egress.
  */
 
+const api = require('@forge/api');
+const { route } = require('@forge/api');
 const {
   getTrackedAccounts,
   fetchAccountIssues,
   fetchConfluenceBriefMetadata,
+  findConfluencePageByTitle,
   getDefaultTalkTrack,
   formatPreCallBriefHtml,
   upsertAccountBriefPage
@@ -60,9 +63,199 @@ function normalizeToken(value) {
     .replace(/[^a-z0-9]+/g, '');
 }
 
+const META_CLEARCALL_LABELS = new Set([
+  'clearcall-sample',
+  'clearcall-incident',
+  'clearcall-blocker',
+  'clearcall-task',
+  'clearcall-vip'
+]);
+
+const KNOWN_SAMPLE_METADATA = {
+  'DEMO-ACME': {
+    accountKey: 'DEMO-ACME',
+    name: 'Acme Corp',
+    label: 'clearcall-DEMO-ACME',
+    arr: '$420,000',
+    arrNumeric: 420000,
+    tier: 'VIP',
+    isSample: true,
+    briefTitles: [
+      'ClearCall Pre-Call Brief: Acme Corp (QBR)',
+      'Acme Corp — ClearCall Account Brief'
+    ]
+  },
+  'DEMO-NORTHSTAR': {
+    accountKey: 'DEMO-NORTHSTAR',
+    name: 'Northstar Health',
+    label: 'clearcall-DEMO-NORTHSTAR',
+    arr: '$280,000',
+    arrNumeric: 280000,
+    tier: 'VIP',
+    isSample: true,
+    briefTitles: [
+      'ClearCall Pre-Call Brief: Northstar Health (QBR)',
+      'Northstar Health — ClearCall Account Brief'
+    ]
+  }
+};
+
+/**
+ * Fallback account discovery used when `@forge/kvs` appears empty in a separate
+ * product/installation partition (for example, `rovo:mcp` or Confluence reading
+ * accounts that were originally seeded from the Jira ClearCall Hub partition).
+ *
+ * Uses only `api.asUser()` Jira/Confluence REST calls — zero external egress and
+ * zero extra scopes.
+ *
+ * @param {string} rawInput
+ * @param {object} [deps]
+ * @returns {Promise<Array<object>>}
+ */
+async function discoverAccountsFromJiraFallback(rawInput, deps = {}) {
+  let requestJira = deps.requestJira;
+  let requestConfluence = deps.requestConfluence;
+  if (!requestJira || !requestConfluence) {
+    try {
+      const userClient = api.asUser();
+      requestJira = requestJira || ((url, init) => userClient.requestJira(url, init));
+      requestConfluence =
+        requestConfluence || ((url, init) => userClient.requestConfluence(url, init));
+    } catch {
+      return [];
+    }
+  }
+
+  const labelClauses = [
+    'labels = "clearcall-sample"',
+    'labels = "clearcall-DEMO-ACME"',
+    'labels = "clearcall-DEMO-NORTHSTAR"'
+  ];
+  const cleanRaw = String(rawInput || '').trim();
+  if (cleanRaw && /^[A-Za-z0-9_-]+$/.test(cleanRaw)) {
+    const candidateLabel = cleanRaw.toLowerCase().startsWith('clearcall-')
+      ? cleanRaw
+      : `clearcall-${cleanRaw}`;
+    labelClauses.push(`labels = "${candidateLabel}"`);
+  }
+
+  let issues = [];
+  try {
+    const response = await requestJira(route`/rest/api/3/search/jql`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        jql: labelClauses.join(' OR '),
+        maxResults: 50,
+        fields: ['labels']
+      })
+    });
+    if (response && response.ok) {
+      const payload = await response.json();
+      issues = Array.isArray(payload?.issues) ? payload.issues : [];
+    }
+  } catch (err) {
+    console.warn('[ClearCall Action] Jira fallback discovery failed:', err?.message || String(err));
+    return [];
+  }
+
+  const discoveredMap = new Map();
+  for (const issue of issues) {
+    const labels = Array.isArray(issue?.fields?.labels) ? issue.fields.labels : [];
+    for (const label of labels) {
+      const trimmed = String(label || '').trim();
+      const lower = trimmed.toLowerCase();
+      if (!lower.startsWith('clearcall-') || META_CLEARCALL_LABELS.has(lower)) {
+        continue;
+      }
+      const key = trimmed.replace(/^clearcall-/i, '');
+      const upperKey = key.toUpperCase();
+      if (discoveredMap.has(upperKey)) {
+        continue;
+      }
+      const known = KNOWN_SAMPLE_METADATA[upperKey];
+      if (known) {
+        discoveredMap.set(upperKey, {
+          accountKey: known.accountKey,
+          name: known.name,
+          label: known.label,
+          arr: known.arr,
+          arrNumeric: known.arrNumeric,
+          tier: known.tier,
+          isSample: true,
+          _briefTitles: known.briefTitles
+        });
+      } else {
+        discoveredMap.set(upperKey, {
+          accountKey: key,
+          name: key,
+          label: trimmed,
+          arr: null,
+          arrNumeric: 0,
+          tier: 'Enterprise',
+          isSample: false,
+          _briefTitles: []
+        });
+      }
+    }
+  }
+
+  if (discoveredMap.size === 0) {
+    return [];
+  }
+
+  // Best-effort lookup of linked Confluence brief pages in the accessible space.
+  let spaceId = null;
+  try {
+    const spaceRes = await requestConfluence(route`/wiki/api/v2/spaces?limit=10`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' }
+    });
+    if (spaceRes && spaceRes.ok) {
+      const spaceData = await spaceRes.json();
+      const spaces = Array.isArray(spaceData?.results) ? spaceData.results : [];
+      const chosen =
+        spaces.find(
+          (s) =>
+            String(s.type || '').toLowerCase() === 'global' &&
+            String(s.status || '').toLowerCase() === 'current'
+        ) || spaces[0];
+      spaceId = chosen?.id ? String(chosen.id) : null;
+    }
+  } catch {
+    spaceId = null;
+  }
+
+  const results = [];
+  for (const acct of discoveredMap.values()) {
+    let confluencePageId = null;
+    if (spaceId && Array.isArray(acct._briefTitles)) {
+      for (const title of acct._briefTitles) {
+        const match = await findConfluencePageByTitle(spaceId, title, requestConfluence);
+        if (match?.id) {
+          confluencePageId = String(match.id);
+          break;
+        }
+      }
+    }
+    const { _briefTitles, ...cleanAccount } = acct;
+    results.push({
+      ...cleanAccount,
+      confluencePageId,
+      confluenceSpaceId: spaceId
+    });
+  }
+
+  return results;
+}
+
 /**
  * Fuzzy-match a user-supplied account name or slug (e.g. `"Acme"`, `"Acme Corp"`,
- * `"northstar"`, `"DEMO-ACME"`) against the tracked account registry in Forge Storage.
+ * `"northstar"`, `"DEMO-ACME"`) against the tracked account registry in Forge Storage,
+ * falling back to live Jira label discovery if KVS is empty in the current product partition.
  *
  * @param {string} rawInput
  * @param {object} [deps]
@@ -74,7 +267,25 @@ function normalizeToken(value) {
  * }>}
  */
 async function resolveTrackedAccount(rawInput, deps = {}) {
-  const accounts = await getTrackedAccounts(deps);
+  let accounts = await getTrackedAccounts(deps);
+  let source = 'kvs';
+
+  if (accounts.length === 0) {
+    const discovered = await discoverAccountsFromJiraFallback(rawInput, deps);
+    if (discovered.length > 0) {
+      accounts = discovered;
+      source = 'jira_label_fallback';
+    }
+  }
+
+  console.info(
+    `[ClearCall Action] ${JSON.stringify({
+      requestedAccount: String(rawInput || '').trim() || null,
+      source,
+      accountCount: accounts.length
+    })}`
+  );
+
   const availableAccounts = accounts.map((acct) => ({
     accountKey: acct.accountKey,
     name: acct.name || acct.accountKey

@@ -574,4 +574,55 @@ describe('ClearCall seeder, cleanup, actions, and resolver integration', () => {
     assert.equal(env.jiraIssues.has('PRE-1'), true);
     assert.equal(env.confluencePages.has('99'), true);
   });
+
+  it('falls back to live Jira label discovery when @forge/kvs is empty (cross-product MCP partition)', async () => {
+    const seededStorage = createMockStorage();
+    const emptyMcpStorage = createMockStorage(); // Simulates isolated MCP/Confluence KVS partition
+    const env = createInMemoryAtlassianEnv({ fixedNowIso: FIXED_NOW });
+    const seedDeps = {
+      now: FIXED_NOW,
+      storage: seededStorage,
+      requestJira: env.requestJira,
+      requestConfluence: env.requestConfluence
+    };
+
+    await seedSampleAccounts(seedDeps);
+
+    const mcpDeps = {
+      now: FIXED_NOW,
+      storage: emptyMcpStorage,
+      requestJira: env.requestJira,
+      requestConfluence: env.requestConfluence,
+      requestTeamworkGraph: async () =>
+        createJsonResponse({
+          data: {
+            atlassianUserAssignedJiraWorkItems: {
+              edges: [
+                {
+                  node: {
+                    id: 'ari:cloud:jira:site:issue/101',
+                    key: 'VIP-101',
+                    assignee: { accountId: 'user-eng-1', name: 'Priya Nair' }
+                  }
+                }
+              ]
+            },
+            atlassianUserInTeams: { edges: [] }
+          }
+        })
+    };
+
+    const readiness = await getAccountReadiness({ accountKey: 'DEMO-ACME' }, {}, mcpDeps);
+    assert.equal(readiness.account.accountKey, 'DEMO-ACME');
+    assert.equal(readiness.verdict, 'HOLD');
+    assert.ok(readiness.score <= 40);
+
+    const blockers = await listAccountBlockers({ accountKey: 'Acme Corp' }, {}, mcpDeps);
+    assert.equal(blockers.jsmIncidents.length, 1);
+    assert.equal(blockers.jiraBlockers.length, 2);
+
+    const owners = await findTeamworkOwners({ accountKey: 'DEMO-ACME' }, {}, mcpDeps);
+    assert.equal(owners.dataSource, 'teamwork_graph');
+    assert.ok(owners.owners.length >= 1);
+  });
 });
