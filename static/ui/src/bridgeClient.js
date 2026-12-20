@@ -6,8 +6,6 @@
  * module evaluation can NEVER throw `BridgeAPIError` before React mounts.
  */
 
-import 'iframe-resizer/js/iframeResizer.contentWindow';
-
 export const MODULE_KEYS = {
   HUB: 'clearcall-hub',
   RISK_PANEL: 'clearcall-risk-panel',

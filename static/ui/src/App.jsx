@@ -57,7 +57,6 @@ export function App() {
   useEffect(() => {
     let active = true;
     (async () => {
-      notifyBridgeReady();
       const resolved = await loadForgeContext();
       if (!active) {
         return;
@@ -74,6 +73,7 @@ export function App() {
           message: `Forge context notice: ${resolved.contextError}`
         });
       }
+      notifyBridgeReady();
       await fetchForModule(resolved.moduleKey, resolved.issueKey);
     })();
     return () => {
